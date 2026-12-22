@@ -1,0 +1,33 @@
+{
+  "name": "dsh-local-model-launcher",
+  "version": "0.1.0",
+  "description": "Lightweight DSH plugin that exposes slash commands and a tool to start, inspect, and stop a local model through existing launcher scripts.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "local-model",
+    "lm-studio",
+    "launcher"
+  ],
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.3.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
