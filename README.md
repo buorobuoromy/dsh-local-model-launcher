@@ -27,19 +27,25 @@
 
 ## 安装
 
-从本地目录安装（路径必须是本目录的绝对路径）：
+从 npm 安装：
+
+```powershell
+dsh plugin --profile desktop add dsh-local-model-launcher
+```
+
+如果刚发布的版本暂未被默认解析到，请明确指定版本：
+
+```powershell
+dsh plugin --profile desktop add dsh-local-model-launcher@0.1.1
+```
+
+也可以从源码目录安装（路径必须是本目录的绝对路径）：
 
 ```powershell
 dsh plugin --profile desktop add "C:\absolute\path\to\dsh-local-model-launcher"
 ```
 
-本机可直接用 DSH 自带 CLI：
-
-```powershell
-& 'D:\Users\qwer1\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd' plugin --profile desktop add 'C:\Users\qwer1\Documents\deepseek-harness\default-workspace\dsh-local-model-launcher'
-```
-
-包发布到 npm 之后可改为 `dsh plugin --profile desktop add dsh-local-model-launcher`。安装或改配置后，按 DSH 提示重新加载插件或重启应用。
+安装或改配置后，按 DSH 提示重新加载插件或重启应用。
 
 ## 配置示例
 
@@ -48,7 +54,7 @@ dsh plugin --profile desktop add "C:\absolute\path\to\dsh-local-model-launcher"
 ```yaml
 - id: local-model-launcher
   config:
-    workspaceDir: C:/Users/qwer1/Documents/deepseek-harness/default-workspace
+    workspaceDir: C:/path/to/your/local-model-workspace
     startScript: start_local_model.ps1
     stopScript: stop_local_model.ps1
     apiUrl: http://127.0.0.1:1234
@@ -69,7 +75,7 @@ dsh plugin --profile desktop add "C:\absolute\path\to\dsh-local-model-launcher"
 
 ### 关于「模型路径、端口、日志目录」
 
-截至 2026-12-22，工作区里既有的两个脚本**不接收参数或环境变量**：模型 key（`qwen3.5-4b`）、端口 `1234`、日志目录 `llmster\daemon_out_*.log` / `daemon_err_*.log`、加载参数（Vulkan、`--gpu max -c 8192 --parallel 1`）以及脚本内部的等待超时都写死在脚本里。因此本插件不提供会误导人的 `modelPath`、`port`、`logDir` 配置项；`startupTimeoutMs` 也不会覆盖脚本内部循环的超时。要真正把这几项变成可配置项，需要先把既有脚本做最小参数化，再让插件传参。
+当前参考实现中的两个脚本**不接收参数或环境变量**：模型 key（`qwen3.5-4b`）、端口 `1234`、日志目录 `llmster\daemon_out_*.log` / `daemon_err_*.log`、加载参数（Vulkan、`--gpu max -c 8192 --parallel 1`）以及脚本内部的等待超时都写在脚本里。因此本插件不提供会误导人的 `modelPath`、`port`、`logDir` 配置项；`startupTimeoutMs` 也不会覆盖脚本内部循环的超时。要真正把这几项变成可配置项，需要先把既有脚本做最小参数化，再让插件传参。
 
 ## 行为说明
 
@@ -83,10 +89,9 @@ dsh plugin --profile desktop add "C:\absolute\path\to\dsh-local-model-launcher"
 ```powershell
 node --check index.js
 npm pack --dry-run
-npm login        # 需要已有 npm 账号与登录凭证
 npm publish --access public
 ```
 
-发布需要 npm 凭证；本仓库未配置发布凭证，也未执行发布。
+发布前请确认 tarball 只包含 `index.js`、`cordis.patch.yml`、`README.md`、`LICENSE`、`package.json`，不包含模型权重、日志或凭据。
 
 MIT License。
