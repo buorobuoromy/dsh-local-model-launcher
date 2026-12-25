@@ -1,433 +1,463 @@
 /**
- * dsh-local-model-launcher
+ * dsh-local-model-launcher — 宿主半边。
  *
- * A thin DSH wrapper around two existing PowerShell scripts:
- *   start_local_model.ps1  -> start the local model service
- *   stop_local_model.ps1   -> stop the local model service
+ * 在 DSH Web server 上注册三条本机 bridge 路由，浏览器顶栏里的开关按钮通过它们工作：
+ *   POST /api/dsh-local-model-launcher/status  汇总 LM Studio 与（可选）Ollama 的就绪状态
+ *   POST /api/dsh-local-model-launcher/start   启动尚未就绪的服务（二者都已就绪时幂等返回）
+ *   POST /api/dsh-local-model-launcher/stop    停止仍在运行的服务（都已停止时幂等返回）
  *
- * The plugin does not bundle or rewrite the launcher. It only registers
- * three slash commands and one model-facing tool that call those scripts.
+ * 安全：只接受本机回环来源（loopback peer + 回环 Host/Origin + 非 cross-site）。
+ * 路由声明 auth:'anonymous' 并用自己的 guard 校验，不依赖宿主的 Peer 体系。
  */
-
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { join } from 'node:path'
 
 export const name = 'dsh-local-model-launcher'
-export const inject = ['commands', 'tools']
 
-const LABEL = 'dsh-local-model-launcher'
-const MAX_CAPTURE_CHARS = 20_000
-/** setTimeout's maximum delay; also a sane upper bound for wrapper timeouts. */
-const MAX_TIMEOUT_MS = 2_147_483_647
+const BRIDGE_PREFIX = '/api/dsh-local-model-launcher'
+const MAX_BODY = 64 * 1024
+const BODY_TIMEOUT_MS = 10000
 
 const DEFAULTS = {
   workspaceDir: '',
-  startScript: 'start_local_model.ps1',
-  stopScript: 'stop_local_model.ps1',
   apiUrl: 'http://127.0.0.1:1234',
   modelId: 'qwen3.5-4b',
-  probeTimeoutMs: 1_500,
-  startupTimeoutMs: 360_000,
-  stopTimeoutMs: 120_000,
+  startScript: 'start_local_model.ps1',
+  stopScript: 'stop_local_model.ps1',
+  probeTimeoutMs: 1500,
+  startTimeoutMs: 360000,
+  stopTimeoutMs: 120000,
+  // 可选的第二个本地服务：Ollama。默认关闭，由本机 profile 的 config 开启。
+  ollama: {
+    enabled: false,
+    apiUrl: 'http://127.0.0.1:11434',
+    modelId: 'qwen3.5:4b',
+    startScript: 'start_ollama.ps1',
+    stopScript: 'stop_ollama.ps1',
+    probeTimeoutMs: 1500,
+    startTimeoutMs: 90000,
+    stopTimeoutMs: 30000,
+  },
 }
 
-/** The one start/stop currently owned by this plugin instance, if any. */
-let inFlight = null
+// ---------- 回环 guard ----------
 
-function readConfig(raw) {
-  const config = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
-  const stringValue = (key, fallback) => {
-    const value = config[key] === undefined ? fallback : config[key]
-    if (typeof value !== 'string' || value.trim() === '') {
-      throw new TypeError(`${LABEL}: 配置项 ${key} 必须是非空字符串`)
-    }
-    return value.trim()
-  }
-  const timeoutValue = (key, fallback) => {
-    const value = config[key] === undefined ? fallback : config[key]
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > MAX_TIMEOUT_MS) {
-      throw new TypeError(`${LABEL}: 配置项 ${key} 必须是大于 0 的超时毫秒数（不超过 ${MAX_TIMEOUT_MS}）`)
-    }
-    return Math.floor(value)
-  }
-
-  const rawWorkspace = config.workspaceDir === undefined ? DEFAULTS.workspaceDir : config.workspaceDir
-  if (typeof rawWorkspace !== 'string') {
-    throw new TypeError(`${LABEL}: 配置项 workspaceDir 必须是字符串`)
-  }
-  const workspaceDir = rawWorkspace.trim()
-  if (workspaceDir !== '' && !isAbsolute(workspaceDir)) {
-    throw new TypeError(`${LABEL}: 配置项 workspaceDir 必须是绝对路径（或留空）`)
-  }
-
-  const apiUrl = stringValue('apiUrl', DEFAULTS.apiUrl).replace(/\/+$/u, '')
-  try {
-    const url = new URL(apiUrl)
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('unsupported protocol')
-  } catch {
-    throw new TypeError(`${LABEL}: 配置项 apiUrl 必须是 http(s) URL`)
-  }
-
-  return {
-    workspaceDir,
-    startScript: stringValue('startScript', DEFAULTS.startScript),
-    stopScript: stringValue('stopScript', DEFAULTS.stopScript),
-    apiUrl,
-    modelId: stringValue('modelId', DEFAULTS.modelId),
-    probeTimeoutMs: timeoutValue('probeTimeoutMs', DEFAULTS.probeTimeoutMs),
-    startupTimeoutMs: timeoutValue('startupTimeoutMs', DEFAULTS.startupTimeoutMs),
-    stopTimeoutMs: timeoutValue('stopTimeoutMs', DEFAULTS.stopTimeoutMs),
-  }
+function isLoopbackAddress(address) {
+  const value = String(address ?? '').trim()
+  if (value.length === 0) return false
+  const bare = value.startsWith('::ffff:') ? value.slice('::ffff:'.length) : value
+  if (bare === '::1' || bare === '127.0.0.1') return true
+  return /^127\./.test(bare)
 }
 
-function scriptPath(cfg, script) {
-  return isAbsolute(script) ? script : join(cfg.workspaceDir, script)
+function isLoopbackHostname(hostname) {
+  const value = String(hostname ?? '').trim().toLowerCase()
+  return value === 'localhost' || value === '127.0.0.1' || value === '[::1]' || value === '::1'
 }
 
-/** Read-only readiness probe: GET /v1/models, no model inference. */
-async function probe(cfg) {
-  const base = {
-    apiUrl: cfg.apiUrl,
-    modelId: cfg.modelId,
-    checkedAt: new Date().toISOString(),
-    online: false,
-    modelReady: false,
-    state: 'offline',
-    models: [],
-    detail: '',
-  }
-  try {
-    const response = await fetch(`${cfg.apiUrl}/v1/models`, {
-      method: 'GET',
-      headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(cfg.probeTimeoutMs),
-    })
-    if (!response.ok) {
-      return { ...base, detail: `API 返回 HTTP ${response.status}` }
-    }
-    const payload = await response.json().catch(() => null)
-    const models = Array.isArray(payload?.data)
-      ? [...new Set(payload.data.map((item) => (typeof item?.id === 'string' ? item.id : null)).filter(Boolean))]
-      : []
-    const modelReady = models.includes(cfg.modelId)
-    return {
-      ...base,
-      online: true,
-      modelReady,
-      state: modelReady ? 'online' : 'partial',
-      models,
-      detail: modelReady ? '' : `API 已响应，但模型列表中没有 ${cfg.modelId}`,
-    }
-  } catch (error) {
-    const errorName = error && typeof error === 'object' ? error.name : ''
-    const code = error?.cause?.code ?? error?.code
-    const detail = errorName === 'TimeoutError' || errorName === 'AbortError'
-      ? `探测超时（${cfg.probeTimeoutMs} ms）`
-      : code ? `无法连接（${code}）` : '无法连接'
-    return { ...base, detail }
-  }
-}
-
-function withBusy(probed) {
-  return {
-    ...probed,
-    busy: inFlight !== null,
-    action: inFlight?.action ?? null,
-    startedAt: inFlight?.startedAt ?? null,
-  }
-}
-
-async function statusOf(cfg) {
-  return withBusy(await probe(cfg))
-}
-
-function appendCapped(current, chunk) {
-  return (current + chunk).slice(-MAX_CAPTURE_CHARS)
-}
-
-/**
- * Run an existing PowerShell script without a console window. The wrapper
- * timeout only bounds how long this plugin waits; it does not change any
- * timeout or process handling inside the script.
- */
-function runPowerShell(file, cwd, timeoutMs) {
-  return new Promise((resolveRun) => {
-    let child
+function isBridgeRequestAllowed(req) {
+  const peer = String(req?.socket?.remoteAddress ?? '').trim()
+  if (!isLoopbackAddress(peer)) return false
+  if (req.headers?.['sec-fetch-site'] === 'cross-site') return false
+  const rawHost = req.headers?.host
+  if (typeof rawHost === 'string' && rawHost.length > 0) {
     try {
-      child = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file],
-        { cwd, windowsHide: true, env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] },
-      )
-    } catch (error) {
-      resolveRun({
-        ok: false,
-        exitCode: null,
-        timedOut: false,
-        stdout: '',
-        stderr: '',
-        spawnError: error instanceof Error ? error.message : String(error),
-      })
-      return
+      const hostname = new URL(`http://${rawHost}`).hostname.toLowerCase()
+      if (!isLoopbackHostname(hostname)) return false
+    } catch {
+      return false
     }
+  }
+  const origin = req.headers?.origin
+  if (typeof origin === 'string' && origin.length > 0) {
+    try {
+      const hostname = new URL(origin).hostname.toLowerCase()
+      if (hostname !== 'null' && !isLoopbackHostname(hostname)) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
 
-    let stdout = ''
-    let stderr = ''
-    let timedOut = false
+function writeJson(res, status, body) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'referrer-policy': 'no-referrer',
+    'cache-control': 'no-store',
+  })
+  res.end(JSON.stringify(body))
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let size = 0
     let settled = false
-    let timer
-
-    const finish = (run) => {
+    const finish = () => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      resolveRun(run)
+      resolve()
     }
-
-    timer = setTimeout(() => {
-      timedOut = true
-      child.kill()
-    }, timeoutMs)
-    timer.unref?.()
-
-    child.stdout?.on('data', (chunk) => { stdout = appendCapped(stdout, String(chunk)) })
-    child.stderr?.on('data', (chunk) => { stderr = appendCapped(stderr, String(chunk)) })
-    child.once('error', (error) => {
-      finish({ ok: false, exitCode: null, timedOut, stdout, stderr, spawnError: error.message })
+    const timer = setTimeout(finish, BODY_TIMEOUT_MS)
+    if (typeof timer?.unref === 'function') timer.unref()
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > MAX_BODY) finish()
     })
-    child.once('close', (code) => {
-      finish({ ok: !timedOut && code === 0, exitCode: code, timedOut, stdout, stderr, spawnError: null })
+    req.on('end', finish)
+    req.on('error', finish)
+    req.on('close', finish)
+  })
+}
+
+// ---------- 探测 / 运行脚本 ----------
+
+function tailText(text, limit = 4000) {
+  const s = String(text ?? '')
+  return s.length > limit ? s.slice(-limit) : s
+}
+
+function configuredServices(cfg) {
+  const services = [
+    {
+      id: 'lmstudio',
+      name: 'LM Studio',
+      kind: 'openai',
+      apiUrl: cfg.apiUrl,
+      modelId: cfg.modelId,
+      startScript: cfg.startScript,
+      stopScript: cfg.stopScript,
+      probeTimeoutMs: cfg.probeTimeoutMs,
+      startTimeoutMs: cfg.startTimeoutMs,
+      stopTimeoutMs: cfg.stopTimeoutMs,
+    },
+  ]
+  if (cfg.ollama?.enabled === true) {
+    services.push({
+      id: 'ollama',
+      name: 'Ollama',
+      kind: 'ollama',
+      apiUrl: cfg.ollama.apiUrl,
+      modelId: cfg.ollama.modelId,
+      startScript: cfg.ollama.startScript,
+      stopScript: cfg.ollama.stopScript,
+      probeTimeoutMs: cfg.ollama.probeTimeoutMs,
+      startTimeoutMs: cfg.ollama.startTimeoutMs,
+      stopTimeoutMs: cfg.ollama.stopTimeoutMs,
+    })
+  }
+  return services
+}
+
+async function probeService(service) {
+  const base = {
+    id: service.id,
+    name: service.name,
+    kind: service.kind,
+    apiUrl: service.apiUrl,
+    modelId: service.modelId,
+    models: [],
+    online: false,
+    modelReady: false,
+  }
+  const endpoint = service.kind === 'ollama' ? `${service.apiUrl}/api/tags` : `${service.apiUrl}/v1/models`
+  try {
+    const res = await fetch(endpoint, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(Number(service.probeTimeoutMs) || 1500),
+    })
+    if (!res.ok) return { ...base, state: 'offline', detail: `HTTP ${res.status}` }
+    const json = await res.json().catch(() => null)
+    const models = service.kind === 'ollama'
+      ? (Array.isArray(json?.models)
+          ? json.models.map((m) => (typeof m?.name === 'string' ? m.name : typeof m?.model === 'string' ? m.model : '')).filter(Boolean)
+          : [])
+      : (Array.isArray(json?.data)
+          ? json.data.map((m) => (typeof m?.id === 'string' ? m.id : '')).filter(Boolean)
+          : [])
+    const modelReady = models.includes(service.modelId)
+    return {
+      ...base,
+      models,
+      online: true,
+      modelReady,
+      state: modelReady ? 'online' : 'partial',
+      detail: modelReady ? '' : `${service.modelId} not found in model list`,
+    }
+  } catch {
+    return { ...base, state: 'offline', detail: 'not reachable' }
+  }
+}
+
+async function probeStatus(cfg) {
+  const services = await Promise.all(configuredServices(cfg).map(probeService))
+  const primary = services[0]
+  const state = services.every((s) => s.state === 'online')
+    ? 'online'
+    : services.every((s) => s.state === 'offline')
+      ? 'offline'
+      : 'partial'
+  const notReady = services.filter((s) => s.state !== 'online')
+  return {
+    // 保留单服务时的旧字段，供原调用方使用；新字段 services 是逐服务明细。
+    apiUrl: primary.apiUrl,
+    modelId: primary.modelId,
+    models: primary.models,
+    checkedAt: new Date().toISOString(),
+    online: state === 'online',
+    modelReady: state === 'online',
+    state,
+    detail: state === 'partial'
+      ? notReady.map((s) => `${s.name}: ${s.modelReady ? 'ready' : s.detail}`).join('; ')
+      : '',
+    services,
+    readyCount: services.filter((s) => s.state === 'online').length,
+    totalCount: services.length,
+  }
+}
+
+function runPowerShell(scriptPath, cwd, timeoutMs) {
+  return new Promise((resolve) => {
+    let child
+    try {
+      child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+        cwd,
+        windowsHide: true,
+        env: { ...process.env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (error) {
+      resolve({ ok: false, exitCode: null, timedOut: false, stdout: '', stderr: String(error?.message ?? error) })
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    let done = false
+    const finish = (result) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        child.kill()
+      } catch {}
+      finish({ ok: false, exitCode: null, timedOut: true, stdout, stderr })
+    }, Number(timeoutMs) || 120000)
+    child.stdout.on('data', (d) => {
+      stdout = tailText(stdout + d.toString(), 20000)
+    })
+    child.stderr.on('data', (d) => {
+      stderr = tailText(stderr + d.toString(), 20000)
+    })
+    child.on('error', (error) => {
+      finish({ ok: false, exitCode: null, timedOut, stdout, stderr: `${stderr}\n${String(error?.message ?? error)}` })
+    })
+    child.on('close', (code) => {
+      finish({ ok: code === 0 && !timedOut, exitCode: code, timedOut, stdout, stderr })
     })
   })
 }
 
-function clipLine(line) {
-  return line.length > 300 ? `${line.slice(0, 297)}...` : line
-}
-
-/** Extract a short, useful failure reason from a finished wrapper run. */
-function reasonOf(run, timeoutMs, verb) {
-  if (run.spawnError) return `无法启动 PowerShell：${clipLine(run.spawnError)}`
-  if (run.timedOut) {
-    return `${verb}脚本超过 ${timeoutMs} ms 未返回，已终止等待用的 PowerShell 进程；脚本拉起的后台服务可能仍在${verb === '启动' ? '启动' : '退出'}，请用 local-model-status（或斜杠命令 /local-model-status）确认状态。`
-  }
-  const lines = `${run.stdout}\n${run.stderr}`
-    .split(/\r?\n/u)
+function errorLine(run) {
+  const lines = `${run.stdout || ''}\n${run.stderr || ''}`
+    .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (/^ERROR:/i.test(lines[i])) return clipLine(lines[i].replace(/^ERROR:\s*/i, ''))
-  }
-  if (lines.length > 0) return clipLine(lines[lines.length - 1])
+  const err = [...lines].reverse().find((line) => /^ERROR:/i.test(line))
+  if (err) return err.replace(/^ERROR:\s*/i, '')
+  if (run.timedOut) return '脚本运行超时'
+  if (lines.length > 0) return lines[lines.length - 1].slice(0, 300)
   return `脚本退出码 ${run.exitCode}`
 }
 
-function stateLabel(status) {
-  if (status.busy) return status.action === 'stop' ? '正在停止…' : '正在启动…'
-  if (status.state === 'online') return '在线（模型已就绪）'
-  if (status.state === 'partial') return 'API 在线，但目标模型未就绪'
-  return '离线'
-}
+// ---------- 路由 ----------
 
-function formatStatus(status) {
-  const lines = [
-    `状态：${stateLabel(status)}`,
-    `地址：${status.apiUrl}`,
-    `模型：${status.modelId}`,
+function makeRoutes(cfg) {
+  let current = null // { action: 'start' | 'stop', startedAt }
+  const suiteLabel = cfg.ollama?.enabled === true ? '本地模型（LM Studio + Ollama）' : '本地模型'
+
+  const status = async () => {
+    const probe = await probeStatus(cfg)
+    return {
+      ...probe,
+      busy: current !== null,
+      action: current?.action ?? null,
+      startedAt: current?.startedAt ?? null,
+    }
+  }
+
+  const busyReply = async () => ({
+    ok: false,
+    busy: true,
+    error: `正在${current?.action === 'stop' ? '停止' : '启动'}中，请稍候`,
+    status: await status(),
+  })
+
+  const doStart = async () => {
+    if (current !== null) return busyReply()
+    const before = await probeStatus(cfg)
+    if (before.state === 'online') {
+      return { ok: true, changed: false, message: `${suiteLabel}已经在线`, status: await status() }
+    }
+    const targets = configuredServices(cfg).filter((service) =>
+      before.services.find((probe) => probe.id === service.id)?.state !== 'online')
+    current = { action: 'start', startedAt: Date.now() }
+    const failures = []
+    const outputs = []
+    try {
+      for (const service of targets) {
+        if (!cfg.workspaceDir) {
+          failures.push(`${service.name}：尚未配置 workspaceDir，请在 DSH profile 的 cordis.patch.yml 中填写脚本所在目录`)
+          continue
+        }
+        const script = join(cfg.workspaceDir, service.startScript)
+        if (!existsSync(script)) {
+          failures.push(`${service.name}：找不到启动脚本 ${script}`)
+          continue
+        }
+        const run = await runPowerShell(script, cfg.workspaceDir, service.startTimeoutMs)
+        outputs.push(`[${service.name}]\n${[run.stdout, run.stderr].filter(Boolean).join('\n')}`.trim())
+        if (!run.ok) failures.push(`${service.name}：${errorLine(run)}`)
+      }
+    } finally {
+      current = null
+    }
+    const after = await status()
+    const problems = [...new Set([
+      ...failures,
+      ...after.services
+        .filter((service) => service.state !== 'online')
+        .map((service) => `${service.name}未就绪${service.detail ? `：${service.detail}` : ''}`),
+    ])]
+    if (problems.length === 0) {
+      return {
+        ok: true,
+        changed: true,
+        message: `${suiteLabel}已上线`,
+        log: tailText(outputs.join('\n\n'), 3000),
+        status: after,
+      }
+    }
+    return {
+      ok: false,
+      error: `启动失败：${problems.join('；')}`,
+      log: tailText(outputs.join('\n\n'), 4000),
+      status: after,
+    }
+  }
+
+  const doStop = async () => {
+    if (current !== null) return busyReply()
+    const before = await probeStatus(cfg)
+    if (before.state === 'offline') {
+      return { ok: true, changed: false, message: `${suiteLabel}已经离线`, status: await status() }
+    }
+    const targets = configuredServices(cfg).filter((service) =>
+      before.services.find((probe) => probe.id === service.id)?.state !== 'offline')
+    current = { action: 'stop', startedAt: Date.now() }
+    const failures = []
+    const outputs = []
+    try {
+      for (const service of targets) {
+        if (!cfg.workspaceDir) {
+          failures.push(`${service.name}：尚未配置 workspaceDir，请在 DSH profile 的 cordis.patch.yml 中填写脚本所在目录`)
+          continue
+        }
+        const script = join(cfg.workspaceDir, service.stopScript)
+        if (!existsSync(script)) {
+          failures.push(`${service.name}：找不到停止脚本 ${script}`)
+          continue
+        }
+        const run = await runPowerShell(script, cfg.workspaceDir, service.stopTimeoutMs)
+        outputs.push(`[${service.name}]\n${[run.stdout, run.stderr].filter(Boolean).join('\n')}`.trim())
+        if (!run.ok) failures.push(`${service.name}：${errorLine(run)}`)
+      }
+    } finally {
+      current = null
+    }
+    const after = await status()
+    const problems = [...new Set([
+      ...failures,
+      ...after.services
+        .filter((service) => service.state !== 'offline')
+        .map((service) => `${service.name}仍在响应`),
+    ])]
+    if (problems.length === 0) {
+      return {
+        ok: true,
+        changed: true,
+        message: `${suiteLabel}已下线`,
+        log: tailText(outputs.join('\n\n'), 3000),
+        status: after,
+      }
+    }
+    return {
+      ok: false,
+      error: `停止失败：${problems.join('；')}`,
+      log: tailText(outputs.join('\n\n'), 4000),
+      status: after,
+    }
+  }
+
+  const route = (name, handler) => ({
+    kind: 'exact',
+    path: `${BRIDGE_PREFIX}/${name}`,
+    // DSH 0.3.0 WebRoute 默认 auth:'required'，没有 Peer 会回 503；
+    // 这是回环控制口，用自己的 guard 校验，必须显式声明 anonymous。
+    auth: 'anonymous',
+    handler: async (req, res) => {
+      try {
+        if (!isBridgeRequestAllowed(req)) {
+          writeJson(res, 403, { ok: false, error: 'requests must come from the local host' })
+          return
+        }
+        if (String(req.method ?? '').toUpperCase() !== 'POST') {
+          writeJson(res, 405, { ok: false, error: `method not allowed: ${req.method ?? ''}` })
+          return
+        }
+        await readBody(req)
+        const body = await handler()
+        writeJson(res, 200, body)
+      } catch (error) {
+        try {
+          writeJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+        } catch {}
+      }
+    },
+  })
+
+  return [
+    route('status', async () => ({ ok: true, status: await status() })),
+    route('start', doStart),
+    route('stop', doStop),
   ]
-  if (status.models.length > 0) lines.push(`模型列表：${status.models.join(', ')}`)
-  if (!status.busy && status.detail) lines.push(`详情：${status.detail}`)
-  if (status.busy && status.startedAt) lines.push(`开始时间：${status.startedAt}`)
-  return lines
 }
 
-function renderResult(result) {
-  return [result.message, ...formatStatus(result.status)].join('\n')
-}
+// ---------- Cordis 入口 ----------
 
-function missingWorkspaceResult(cfg, probed) {
-  return {
-    ok: false,
-    changed: false,
-    message: '尚未配置 workspaceDir。请在 profile 的 cordis.patch.yml 中，为 local-model-launcher 设置 workspaceDir 为现有启动脚本所在的绝对路径。',
-    status: withBusy(probed),
-  }
-}
-
-async function busyResult(cfg) {
-  const action = inFlight?.action
-  const status = await statusOf(cfg)
-  return {
-    ok: false,
-    changed: false,
-    message: status.busy
-      ? `本地模型正在${action === 'stop' ? '停止' : '启动'}，请等当前操作结束后再试。`
-      : '上一个操作刚刚结束，请重试。',
-    status,
-  }
-}
-
-async function getStatus(cfg) {
-  const status = await statusOf(cfg)
-  return { ok: true, message: `本地模型状态：${stateLabel(status)}`, status }
-}
-
-async function startModel(cfg) {
-  if (inFlight) return busyResult(cfg)
-  const before = await probe(cfg)
-  if (before.state === 'online') {
-    return { ok: true, changed: false, message: '本地模型已经在线（模型已就绪），无需重复启动。', status: withBusy(before) }
-  }
-  if (!cfg.workspaceDir) return missingWorkspaceResult(cfg, before)
-  const file = scriptPath(cfg, cfg.startScript)
-  if (!existsSync(file)) {
-    return {
-      ok: false,
-      changed: false,
-      message: `找不到启动脚本：${file}。请检查配置项 workspaceDir 与 startScript。`,
-      status: withBusy(before),
-    }
-  }
-  if (inFlight) return busyResult(cfg)
-
-  inFlight = { action: 'start', startedAt: new Date().toISOString() }
-  let run
+export function apply(ctx, config = {}) {
+  const supplied = config && typeof config === 'object' ? config : {}
+  const ollama = supplied.ollama && typeof supplied.ollama === 'object' ? supplied.ollama : {}
+  const cfg = { ...DEFAULTS, ...supplied, ollama: { ...DEFAULTS.ollama, ...ollama } }
   try {
-    run = await runPowerShell(file, cfg.workspaceDir, cfg.startupTimeoutMs)
-  } finally {
-    inFlight = null
+    // webServer 是可选依赖；没有它（比如非 web 端）就静默跳过。
+    ctx.inject(['webServer'], (sctx) => {
+      if (typeof sctx.webServer?.register !== 'function') return
+      const routes = makeRoutes(cfg)
+      sctx.effect(
+        () => routes.map((r) => sctx.webServer.register(r)),
+        'dsh-local-model-launcher: bridge',
+      )
+    })
+  } catch (error) {
+    try {
+      console.warn('[dsh-local-model-launcher] failed to mount bridge: ' + String(error?.message ?? error))
+    } catch {}
   }
-  const after = await statusOf(cfg)
-
-  if (run.ok && after.state === 'online') {
-    return {
-      ok: true,
-      changed: true,
-      message: '本地模型已上线。',
-      status: after,
-      exitCode: run.exitCode,
-      timedOut: run.timedOut,
-    }
-  }
-  const reason = run.ok
-    ? `启动脚本已成功退出，但探测未发现 ${cfg.modelId} 就绪`
-    : reasonOf(run, cfg.startupTimeoutMs, '启动')
-  return {
-    ok: false,
-    changed: false,
-    message: `启动失败：${reason}`,
-    status: after,
-    exitCode: run.exitCode,
-    timedOut: run.timedOut,
-  }
-}
-
-async function stopModel(cfg) {
-  if (inFlight) return busyResult(cfg)
-  const before = await probe(cfg)
-  if (before.state === 'offline') {
-    return { ok: true, changed: false, message: '本地模型已经离线，无需重复停止。', status: withBusy(before) }
-  }
-  if (!cfg.workspaceDir) return missingWorkspaceResult(cfg, before)
-  const file = scriptPath(cfg, cfg.stopScript)
-  if (!existsSync(file)) {
-    return {
-      ok: false,
-      changed: false,
-      message: `找不到停止脚本：${file}。请检查配置项 workspaceDir 与 stopScript。`,
-      status: withBusy(before),
-    }
-  }
-  if (inFlight) return busyResult(cfg)
-
-  inFlight = { action: 'stop', startedAt: new Date().toISOString() }
-  let run
-  try {
-    run = await runPowerShell(file, cfg.workspaceDir, cfg.stopTimeoutMs)
-  } finally {
-    inFlight = null
-  }
-  const after = await statusOf(cfg)
-
-  if (run.ok && after.state === 'offline') {
-    return {
-      ok: true,
-      changed: true,
-      message: '本地模型已下线。',
-      status: after,
-      exitCode: run.exitCode,
-      timedOut: run.timedOut,
-    }
-  }
-  const reason = run.ok
-    ? `停止脚本已成功退出，但 ${cfg.apiUrl} 仍然可以访问`
-    : reasonOf(run, cfg.stopTimeoutMs, '停止')
-  return {
-    ok: false,
-    changed: false,
-    message: `停止失败：${reason}`,
-    status: after,
-    exitCode: run.exitCode,
-    timedOut: run.timedOut,
-  }
-}
-
-export function apply(ctx, rawConfig = {}) {
-  const cfg = readConfig(rawConfig)
-
-  const runAction = (action) => {
-    if (action === 'start') return startModel(cfg)
-    if (action === 'stop') return stopModel(cfg)
-    return getStatus(cfg)
-  }
-
-  const commandHandler = async (action) => {
-    const result = await runAction(action)
-    return { kind: result.ok ? 'success' : 'error', text: renderResult(result) }
-  }
-
-  ctx.effect(() => [
-    ctx.commands.register({
-      definitionId: `${LABEL}:start`,
-      name: 'start-local-model',
-      description: '启动本地小模型服务（通过既有启动脚本）',
-      handler: () => commandHandler('start'),
-    }),
-    ctx.commands.register({
-      definitionId: `${LABEL}:status`,
-      name: 'local-model-status',
-      description: '查看本地小模型 API 与目标模型是否就绪',
-      handler: () => commandHandler('status'),
-    }),
-    ctx.commands.register({
-      definitionId: `${LABEL}:stop`,
-      name: 'stop-local-model',
-      description: '停止本地小模型服务（通过既有停止脚本）',
-      handler: () => commandHandler('stop'),
-    }),
-  ], `${LABEL}: slash commands`)
-
-  ctx.effect(() => ctx.tools.register(defineTool({
-    name: 'local_model_launcher',
-    description: '管理由现有启动脚本控制的本地小模型服务。action=start 启动（已就绪则不重复启动），status 只读探测 API 与目标模型状态，stop 停止（已离线则不重复停止）。启动可能耗时数十秒到数分钟。该工具只调用启动脚本，不执行模型推理。',
-    parameters: {
-      action: {
-        type: 'string',
-        enum: ['start', 'status', 'stop'],
-        required: true,
-        description: '要执行的动作：start 启动，status 查看状态，stop 停止',
-      },
-    },
-    output: {
-      schema: { type: 'string' },
-      render: (_args, text) => [{ type: 'text', text }],
-    },
-    timeoutMs: Math.max(cfg.startupTimeoutMs, cfg.stopTimeoutMs) + 30_000,
-    execute: async (args) => {
-      const result = await runAction(args.action)
-      return renderResult(result)
-    },
-  })), `${LABEL}: model tool`)
 }
