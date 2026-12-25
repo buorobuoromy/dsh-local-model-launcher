@@ -1,3 +1,26 @@
+# dsh-local-model-launcher — DSH bundle manifest.
+#
+# 在会话顶栏放一个电源图标按钮，通过用户提供的 PowerShell 脚本控制本地模型服务。
+# 安装后请把 workspaceDir 设为四个脚本所在目录（绝对路径）；脚本不随 npm 包分发。
+# 默认只控制 LM Studio 兼容的 HTTP 服务；需要同时控制 Ollama 时开启 ollama.enabled。
 - insert:
     - id: local-model-launcher
       name: dsh-local-model-launcher
+      config:
+        workspaceDir: ''
+        apiUrl: http://127.0.0.1:1234
+        modelId: qwen3.5-4b
+        startScript: start_local_model.ps1
+        stopScript: stop_local_model.ps1
+        probeTimeoutMs: 1500
+        startTimeoutMs: 360000
+        stopTimeoutMs: 120000
+        ollama:
+          enabled: false
+          apiUrl: http://127.0.0.1:11434
+          modelId: qwen3.5:4b
+          startScript: start_ollama.ps1
+          stopScript: stop_ollama.ps1
+          probeTimeoutMs: 1500
+          startTimeoutMs: 90000
+          stopTimeoutMs: 30000
