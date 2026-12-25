@@ -1,7 +1,7 @@
 {
   "name": "dsh-local-model-launcher",
-  "version": "0.1.1",
-  "description": "Lightweight DSH plugin that exposes slash commands and a tool to start, inspect, and stop a local model through existing launcher scripts.",
+  "version": "1.0.0",
+  "description": "Top-bar power switch for DSH: start, stop, and inspect local LM Studio and optional Ollama services through workspace PowerShell scripts.",
   "license": "MIT",
   "homepage": "https://github.com/buorobuoromy/dsh-local-model-launcher#readme",
   "repository": {
@@ -15,10 +15,12 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
@@ -26,9 +28,11 @@
   "keywords": [
     "dsh",
     "dsh-plugin",
+    "deepseek-harness",
     "local-model",
     "lm-studio",
-    "launcher"
+    "ollama",
+    "power-switch"
   ],
   "engines": {
     "node": ">=20",
@@ -37,6 +41,13 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   }
 }
