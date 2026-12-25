@@ -1,97 +1,92 @@
 # dsh-local-model-launcher
 
-一个轻量的 DSH 插件：把**已有的**本地模型启动/停止脚本包装成斜杠命令和一个模型工具。
+一个给 DSH Web 用的本地模型开关。它在**会话页右上角工具栏**放一个电源图标，用一个按钮启停、查看本机 LM Studio 与可选 Ollama 的状态。脚本、模型权重和运行时都不在 npm 包里。
 
-它不重写启动逻辑，不安装模型运行时，也不自带权重、日志或密钥。
+## 功能
 
-## 提供什么
-
-| 类型 | 名称 | 作用 |
+| 按钮 | 状态 | 点击 |
 | --- | --- | --- |
-| 斜杠命令 | `/start-local-model` | 调用既有启动脚本；已在线时不重复启动 |
-| 斜杠命令 | `/local-model-status` | 只读探测 API 与目标模型是否就绪 |
-| 斜杠命令 | `/stop-local-model` | 调用既有停止脚本；已离线时不重复停止 |
-| 工具 | `local_model_launcher` | 同上三种能力，参数 `action: "start" \| "status" \| "stop"` |
+| 绿色 | 已启用的服务全部就绪 | 停止 |
+| 黄色 | 只有部分服务就绪（或正在启停，图标旋转） | 只启动未就绪的服务；已就绪的不动 |
+| 灰色 | 所有已启用服务离线 | 启动 |
 
-状态取值：`online`（API 与模型都就绪）、`partial`（API 响应但目标模型不在模型列表里）、`offline`（连不上）。启动/停止进行中时返回 `busy: true`。
+- 每 5 秒做一次只读探测；LM Studio 看 `GET {apiUrl}/v1/models` 是否包含 `modelId`，Ollama 看 `GET {apiUrl}/api/tags` 是否包含 `modelId`。不会调用模型生成。
+- 启停前先探测，脚本退出后再复查；结果以短提示显示在按钮下方。启动/停止只对状态不是目标的已启用服务执行，已有任务运行时忽略重复点击。
+- 顶栏按钮在打开一个会话后显示（空白新会话页的 leading 位置由 DSH/unlag 使用）。
 
 ## 运行前提
 
-- Windows，可调用 `powershell.exe`（Windows PowerShell 5.1 语义）。
-- 已有可独立运行的启动/停止脚本，默认文件名：
-  - `start_local_model.ps1`
-  - `stop_local_model.ps1`
-- 这两个脚本与 LM Studio 的 `llmster` / `lms` 运行时、模型目录位于同一个工作目录（脚本以 `$PSScriptRoot` 定位它们）。本插件**不安装** LM Studio、模型权重或驱动。
-- DSH 提供 `commands`、`tools` 服务及 `@deepseek-ai/dsh-tools` 模块；插件自身没有第三方依赖。`package.json` 声明 `dsh >= 0.3.0-rc.1`、Node.js `>= 20`。
-- 默认探测 `http://127.0.0.1:1234/v1/models`，期望模型 id 为 `qwen3.5-4b`。
+- Windows + PowerShell 5.1 或更新版本；Node.js >= 20；DSH >= 0.3.0-rc.1。
+- 自备可独立运行的启停脚本。默认文件名（相对 `workspaceDir`，必须在已配置的目录中存在）：
+  - LM Studio：`start_local_model.ps1`、`stop_local_model.ps1`
+  - Ollama（可选）：`start_ollama.ps1`、`stop_ollama.ps1`
+- 脚本是接口契约：启动脚本应退出 0 且退出时服务/模型已就绪；停止脚本应退出 0 且退出时服务不再响应。脚本内部如何处理后台进程、模型加载、端口和日志由用户自己的实现决定。
+- 本插件不安装 LM Studio / Ollama，不下载模型，不携带模型权重、日志、API 密钥、运行时或脚本。请确保自己的脚本启动的服务与下面配置的 URL、模型 id 一致。
 
 ## 安装
 
-从 npm 安装：
-
 ```powershell
-dsh plugin --profile desktop add dsh-local-model-launcher
+dsh plugin --profile desktop add dsh-local-model-launcher@1.0.0
 ```
 
-如果刚发布的版本暂未被默认解析到，请明确指定版本：
+可在 DSH 插件市场搜索 `buorobuoromy/dsh-local-model-launcher`（上架状态以市场列表为准）。如果 DSH 已运行，按会话顶栏的 unlag 刷新按钮（↻，在电源按钮左侧）或重新打开应用，使客户端半边重新加载。安装后首次客户端加载会读取最新 bundle 图。
 
-```powershell
-dsh plugin --profile desktop add dsh-local-model-launcher@0.1.1
-```
+## 配置
 
-也可以从源码目录安装（路径必须是本目录的绝对路径）：
-
-```powershell
-dsh plugin --profile desktop add "C:\absolute\path\to\dsh-local-model-launcher"
-```
-
-安装或改配置后，按 DSH 提示重新加载插件或重启应用。
-
-## 配置示例
-
-插件自带的 `cordis.patch.yml` 只按包名插入条目，不含个人路径。安装后在当前 profile 的用户层 `cordis.patch.yml`（如 `~/.dsh/profiles/desktop/cordis.patch.yml`）中，按已有条目 `id` 追加或合并一段配置：
+安装后的默认 `cordis.patch.yml` 中 `workspaceDir` 是空字符串，只放置了中性的默认值；**启动前必须在 DSH profile 的用户层 `cordis.patch.yml` 中覆盖本插件 id 的配置**，至少提供 `workspaceDir`。示例（路径改成你的脚本目录）：
 
 ```yaml
 - id: local-model-launcher
   config:
-    workspaceDir: C:/path/to/your/local-model-workspace
-    startScript: start_local_model.ps1
-    stopScript: stop_local_model.ps1
+    workspaceDir: 'C:\path\to\your\local-model-scripts'
+    # 下面均是默认值，可按需覆盖
     apiUrl: http://127.0.0.1:1234
     modelId: qwen3.5-4b
+    startScript: start_local_model.ps1
+    stopScript: stop_local_model.ps1
     probeTimeoutMs: 1500
-    startupTimeoutMs: 360000
+    startTimeoutMs: 360000
     stopTimeoutMs: 120000
+    ollama:
+      enabled: false
+      apiUrl: http://127.0.0.1:11434
+      modelId: qwen3.5:4b
+      startScript: start_ollama.ps1
+      stopScript: stop_ollama.ps1
+      probeTimeoutMs: 1500
+      startTimeoutMs: 90000
+      stopTimeoutMs: 30000
 ```
 
-| 配置项 | 默认值 | 说明 |
+| 配置 | 默认值 | 说明 |
 | --- | --- | --- |
-| `workspaceDir` | 空 | 现有脚本所在目录的**绝对路径**。为空时插件仍可加载，但启动/停止会报错提醒配置。 |
-| `startScript` / `stopScript` | `start_local_model.ps1` / `stop_local_model.ps1` | 相对 `workspaceDir` 的脚本名或绝对路径。 |
-| `apiUrl` | `http://127.0.0.1:1234` | 仅用于 `GET /v1/models` 探测；改它不会改变脚本监听的端口。 |
-| `modelId` | `qwen3.5-4b` | 仅用于判断目标模型是否就绪；改它不会让脚本加载别的模型。 |
-| `probeTimeoutMs` | `1500` | 单次状态探测超时。 |
-| `startupTimeoutMs` / `stopTimeoutMs` | `360000` / `120000` | 插件等待脚本返回的包装器超时；超时只终止等待用的 PowerShell 进程。 |
+| `workspaceDir` | `''` | **必填的实际使用配置**：脚本目录的绝对路径；留空时状态可看，但点击启动/停止会返回缺少配置的错误 |
+| `apiUrl` / `modelId` | `http://127.0.0.1:1234` / `qwen3.5-4b` | LM Studio 的 OpenAI 兼容 `/v1/models` 端点与模型 id；`apiUrl` 不带尾部斜杠 |
+| `startScript` / `stopScript` | `start_local_model.ps1` / `stop_local_model.ps1` | 相对 `workspaceDir` 的脚本文件名 |
+| `probeTimeoutMs` | `1500` | 单次探测 HTTP 超时 |
+| `startTimeoutMs` / `stopTimeoutMs` | `360000` / `120000` | 等待每个服务脚本的超时；超时会结束等待用的 PowerShell 进程并报错 |
+| `ollama.enabled` | `false` | 设为 `true` 才把 Ollama 纳入按钮和状态汇总 |
+| `ollama.apiUrl` / `modelId` | `http://127.0.0.1:11434` / `qwen3.5:4b` | Ollama `/api/tags` 端点与模型 id |
+| `ollama.startScript` / `stopScript` | `start_ollama.ps1` / `stop_ollama.ps1` | 相对 `workspaceDir` 的 Ollama 脚本 |
+| `ollama.probeTimeoutMs` | `1500` | Ollama 单次探测超时 |
+| `ollama.startTimeoutMs` / `stopTimeoutMs` | `90000` / `30000` | 等待每个 Ollama 脚本的超时 |
 
-### 关于「模型路径、端口、日志目录」
+`ollama.enabled: false` 是单服务模式（仅 LM Studio）。`ollama.enabled: true` 时：两个都就绪为绿；只有其一就绪或离线为黄，点击只补启动未就绪项；两个都离线为灰，点击依次启动两者。模型路径、端口、日志位置、启动重试等是脚本内部的配置，插件只负责调用脚本并探测最终结果；要改变实际端口/模型请同时修改脚本和这里的 URL/id。
 
-当前参考实现中的两个脚本**不接收参数或环境变量**：模型 key（`qwen3.5-4b`）、端口 `1234`、日志目录 `llmster\daemon_out_*.log` / `daemon_err_*.log`、加载参数（Vulkan、`--gpu max -c 8192 --parallel 1`）以及脚本内部的等待超时都写在脚本里。因此本插件不提供会误导人的 `modelPath`、`port`、`logDir` 配置项；`startupTimeoutMs` 也不会覆盖脚本内部循环的超时。要真正把这几项变成可配置项，需要先把既有脚本做最小参数化，再让插件传参。
+## 宿主接口与安全
 
-## 行为说明
+Web 端通过以下三条**仅接受本机回环来源**的 POST 路由工作（请求体为空 JSON）：
 
-- 启动：先探测；模型已在线则返回成功但不重复运行脚本。否则在超时内运行启动脚本，结束后重新探测，只有脚本成功退出且模型就绪才算成功。
-- 停止：先探测；已离线则成功但不重复运行脚本。否则运行停止脚本并重新探测，API 不再响应才算成功。
-- 失败时优先显示脚本输出的 `ERROR:` 行，其次显示最后一行输出；工具结果同时带上最新探测状态。
-- 这是对已有脚本的薄包装，不处理端口冲突、驱动异常、模型缺失等脚本自身的问题，也不执行任何模型推理。
+- `POST /api/dsh-local-model-launcher/status`
+- `POST /api/dsh-local-model-launcher/start`
+- `POST /api/dsh-local-model-launcher/stop`
 
-## 发布（维护者）
+`status` 返回 `{ ok: true, status }`；`start/stop` 返回 `{ ok, changed?, message?, error?, log?, status }`。`status.state` 为 `online` / `partial` / `offline`，`services[]` 给出逐服务的 `id/name/apiUrl/modelId/models/online/modelReady/state/detail`，顶层 `readyCount/totalCount` 统计已启用服务；旧的顶层 `apiUrl/modelId/models` 保留指向 LM Studio。请求处理检查 loopback peer、Host、Origin 与 `sec-fetch-site`；路由只暴露本机脚本的既有操作，不接受任意命令、脚本路径或 URL 作为请求参数。脚本输出只保留日志尾部用于诊断，不写回包或浏览器存储。
 
-```powershell
-node --check index.js
-npm pack --dry-run
-npm publish --access public
-```
+## 验证边界
 
-发布前请确认 tarball 只包含 `index.js`、`cordis.patch.yml`、`README.md`、`LICENSE`、`package.json`，不包含模型权重、日志或凭据。
+已在 Windows + DSH 0.3.0-rc.1 实测绿色停止两者、灰色从全离线启动两者、黄色只补齐缺失的 Ollama，以及最终 `online`、`2/2` 的 UI 状态；发布文件另做 `node --check`、JSON/YAML 解析、`npm pack` 内容检查与公开版本一致性校验。模型生成质量、吞吐，以及不同机器上自备脚本的行为不在插件验证范围内；本仓库不包含发布者自己的脚本和运行时。
 
-MIT License。
+## 许可
+
+[MIT](./LICENSE)
